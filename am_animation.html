@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AM Animation — Fixed Scroll vs FFT</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  *{ box-sizing:border-box; font-family: system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; }
+  body{ margin:16px; color:#ffffff; background:#ffffff; }
+  h1{ font-size:20px; margin:0 0 10px; color:#000000 }
+  .panel{ border:1px solid #0f0f0f; border-radius:10px; padding:10px; box-shadow:0 1px 3px rgba(0,0,0,.05); }
+  .grid2{ display:grid; grid-template-columns: 1.5fr 1fr; gap:12px; align-items:start; color:#000000}
+  .ctrls{ display:grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap:10px; margin:10px 0 12px; color:#000000}
+  .ctrl{ display:grid; gap:6px; font-size:13px; color:#000000 }
+  label{ font-weight:600; font-size:13px; color:#000000 }
+  input[type="range"]{ width:100%; color:#000000}
+  canvas{ width:100%; height:220px; display:block; background:#ffffff; }
+  .caption{ font-size:12px; color:#000000; margin-top:6px; }
+  .eq{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size:12px; white-space:pre-wrap;
+       background:#ffffff; border:1px solid #ffffff; border-radius:10px; padding:10px; }
+</style>
+</head>
+<body>
+
+<header style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
+  <img src="RedWolfLogo.png" alt="Red Wolf Reliability Logo" style="height:100px;">
+  <h1 style="margin:0;">Amplitude Modulation — Carrier, Sidebands, and FFT</h1>
+</header>
+
+<div class="ctrls panel">
+  <div class="ctrl">
+    <label for="fc">Carrier (f_c)(Hz)</label>
+    <input id="fc" type="range" min="5" max="500" step="1" value="120" />
+    <div id="fcVal">120 Hz</div>
+  </div>
+  <div class="ctrl">
+    <label for="fm">Modulation (f_m)(Hz)</label>
+    <input id="fm" type="range" min="0.5" max="80" step="0.5" value="8" />
+    <div id="fmVal">8.0 Hz</div>
+  </div>
+  <div class="ctrl">
+    <label for="midx">Modulation Index (m)</label>
+    <input id="midx" type="range" min="0" max="1" step="0.05" value="0.8" />
+    <div id="midxVal">0.80</div>
+  </div>
+  <div class="ctrl">
+    <label for="twin">Time Window (s)</label>
+    <input id="twin" type="range" min="0.25" max="5" step="0.25" value="1.5" />
+    <div id="twinVal">1.50 s</div>
+  </div>
+  <div class="ctrl">
+    <label for="speed">Scroll Speed (×)</label>
+    <input id="speed" type="range" min="0" max="0.5" step="0.001" value="0.25" />
+    <div id="speedVal">0.25×</div>
+  </div>
+  <div class="ctrl">
+    <label for="fftN">FFT Window (samples)</label>
+    <input id="fftN" type="range" min="512" max="4096" step="512" value="2048" />
+    <div id="fftNVal">2048</div>
+  </div>
+</div>
+
+<div class="grid2">
+  <div class="panel">
+    <canvas id="top" width="1200" height="220"></canvas>
+    <div id="freqInfo" class="caption"></div>
+  </div>
+  <div id="eqBox" class="panel eq"></div>
+</div>
+
+<div class="panel" style="margin-top:12px;">
+  <canvas id="mid" width="1200" height="220"></canvas>
+  <div class="caption">AM Time Waveform </div>
+</div>
+
+<div class="panel" style="margin-top:12px;">
+  <canvas id="fft" width="1200" height="220"></canvas>
+  <div class="caption">FFT Spectrum (0–580 Hz)</div>
+</div>
+
+<script>
+/*** Constants ***/
+const Fs = 4000;      // fixed sampling rate for the FFT (Hz)
+const dt = 1 / Fs;
+const FMAX = 580;     // spectrum x-axis cap
+
+/*** Params ***/
+let fc = 120, fm = 8, mIdx = 0.8;
+let tWindow = 1.5, speed = 0.25;
+let NfftTarget = 2048;
+
+/*** DOM hooks ***/
+function hook(id, lab, fmt){
+  const slider = document.getElementById(id);
+  const label  = document.getElementById(lab);
+  const updateLabel = ()=>{ label.textContent = fmt(slider.value); };
+  slider.addEventListener('input', ()=>{ updateLabel(); applyUI(); });
+  return { slider, label, updateLabel };
+}
+const sFc    = hook('fc','fcVal',    v=>`${v} Hz`);
+const sFm    = hook('fm','fmVal',    v=>`${(+v).toFixed(1)} Hz`);
+const sM     = hook('midx','midxVal',v=>(+v).toFixed(2));
+const sTw    = hook('twin','twinVal',v=>(+v).toFixed(2)+' s');
+const sSpd   = hook('speed','speedVal',v=>(+v).toFixed(2)+'×');
+const sNfft  = hook('fftN','fftNVal', v=>v);
+[sFc,sFm,sM,sTw,sSpd,sNfft].forEach(h=>h.updateLabel());
+applyUI();
+
+function applyUI(){
+  fc = +sFc.slider.value;
+  fm = +sFm.slider.value;
+  mIdx = +sM.slider.value;
+  tWindow = +sTw.slider.value;
+  speed = +sSpd.slider.value;
+  NfftTarget = +sNfft.slider.value;
+  updateEq(); updateCaption();
+}
+
+/*** Times: simTime = true signal time (for FFT), viewTime = what the plots show ***/
+let simTime = 0;
+let viewTime = 0;
+
+/*** FFT circular buffer (fixed-rate samples) ***/
+function nextPow2(v){ let p=1; while(p<v) p<<=1; return p; }
+function makeFftBuf(N){ return {N, re:new Float32Array(N), widx:0, filled:0}; }
+let fftBuf = makeFftBuf(nextPow2(NfftTarget));
+function ensureFftSize(){
+  const N = nextPow2(Math.min(NfftTarget, 8192));
+  if (N !== fftBuf.N) fftBuf = makeFftBuf(N);
+}
+function pushFftSample(x){
+  fftBuf.re[fftBuf.widx] = x;
+  fftBuf.widx = (fftBuf.widx + 1) % fftBuf.N;
+  if (fftBuf.filled < fftBuf.N) fftBuf.filled++;
+}
+
+/*** FFT (radix-2) ***/
+function fftRadix2(re, im){
+  const n = re.length;
+  for (let i=0,j=0;i<n;i++){
+    if(i<j){ const tr=re[i]; re[i]=re[j]; re[j]=tr; const ti=im[i]; im[i]=im[j]; im[j]=ti; }
+    let m=n>>1; while(m && (j&m)){ j&=~m; m>>=1; } j|=m;
+  }
+  for(let len=2; len<=n; len<<=1){
+    const ang = -2*Math.PI/len, wr0=Math.cos(ang), wi0=Math.sin(ang);
+    for(let i=0;i<n;i+=len){
+      let wr=1, wi=0, half=len>>1;
+      for(let k=0;k<half;k++){
+        const j=i+k, l=j+half;
+        const vRe = re[l]*wr - im[l]*wi;
+        const vIm = re[l]*wi + im[l]*wr;
+        const uRe = re[j],  uIm = im[j];
+        re[j] = uRe + vRe; im[j] = uIm + vIm;
+        re[l] = uRe - vRe; im[l] = uIm - vIm;
+        const nwr = wr*wr0 - wi*wi0, nwi = wr*wi0 + wi*wr0; wr = nwr; wi = nwi;
+      }
+    }
+  }
+}
+
+/*** Drawing helpers ***/
+function clear(ctx){
+  const w=ctx.canvas.width,h=ctx.canvas.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle = '#d0d0d0'; ctx.globalAlpha=.25; ctx.lineWidth=1; ctx.beginPath();
+  for(let i=1;i<10;i++){ const x=w*i/10; ctx.moveTo(x,0); ctx.lineTo(x,h); const y=h*i/10; ctx.moveTo(0,y); ctx.lineTo(w,y); }
+  ctx.stroke(); ctx.globalAlpha=1;
+  ctx.strokeStyle = '#666'; ctx.beginPath(); ctx.moveTo(0,h/2); ctx.lineTo(w,h/2); ctx.stroke();
+}
+function mapY(v,h,yMin,yMax){ return h - ((v - yMin)/(yMax - yMin))*h; }
+
+/*** Signal functions ***/
+function carrierAt(t){ return Math.cos(2*Math.PI*fc*t); }
+function modAt(t){     return Math.cos(2*Math.PI*fm*t); }
+function amAt(t){      return (1 + mIdx * Math.cos(2*Math.PI*fm*t)) * Math.cos(2*Math.PI*fc*t); }
+
+/*** Time plots use viewTime ONLY (scroll speed) ***/
+function drawOverlaidTime(ctx){
+  const w=ctx.canvas.width, h=ctx.canvas.height; clear(ctx);
+  const N=800;
+  // carrier
+  ctx.lineWidth=1.6; ctx.strokeStyle='#0a84ff'; ctx.beginPath();
+  for(let i=0;i<N;i++){
+    const tt = viewTime - tWindow + (i/(N-1))*tWindow;
+    const yv = carrierAt(tt);
+    const x  = (i/(N-1))*w; const y = mapY(yv, h, -1.25, 1.25);
+    if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  } ctx.stroke();
+  // modulator
+  ctx.strokeStyle='#e95f28'; ctx.beginPath();
+  for(let i=0;i<N;i++){
+    const tt = viewTime - tWindow + (i/(N-1))*tWindow;
+    const yv = modAt(tt);
+    const x  = (i/(N-1))*w; const y = mapY(yv, h, -1.25, 1.25);
+    if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  } ctx.stroke();
+}
+
+function drawSingleTime(ctx){
+  const w=ctx.canvas.width, h=ctx.canvas.height; clear(ctx);
+  const N=800; ctx.lineWidth=1.6; ctx.strokeStyle='#16a34a'; ctx.beginPath();
+  const yMax = Math.max(1.3, 1+mIdx), yMin = -yMax;
+  for(let i=0;i<N;i++){
+    const tt = viewTime - tWindow + (i/(N-1))*tWindow;
+    const yv = amAt(tt);
+    const x  = (i/(N-1))*w; const y = mapY(yv, h, yMin, yMax);
+    if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  } ctx.stroke();
+}
+
+/*** FFT drawing (0–580 Hz) uses true Fs, independent of scroll speed ***/
+function drawFFT(ctx){
+  const w=ctx.canvas.width, h=ctx.canvas.height; clear(ctx);
+  if (fftBuf.filled < 8) return;
+
+  const N = fftBuf.N;
+  const re = new Float32Array(N), im = new Float32Array(N);
+  // oldest → newest (widx is write position)
+  for(let i=0;i<N;i++){
+    const idx = (fftBuf.widx + i) % N;
+    const win = 0.5*(1 - Math.cos(2*Math.PI*i/(N-1)));
+    re[i] = fftBuf.re[idx] * win; im[i] = 0;
+  }
+  fftRadix2(re, im);
+
+  const M = N/2, df = Fs/N, maxBin = Math.min(M-1, Math.floor(FMAX/df));
+  let maxMag = 1e-12;
+  for(let k=0;k<=maxBin;k++){
+    const mag = Math.hypot(re[k], im[k]) * (2/N);
+    if (mag > maxMag) maxMag = mag;
+  }
+
+  ctx.strokeStyle='#7c3aed'; ctx.lineWidth=1.5; ctx.beginPath();
+  for(let k=0;k<=maxBin;k++){
+    const f = k*df;
+    const x = (f / FMAX) * w;
+    const mag = Math.hypot(re[k], im[k]) * (2/N);
+    const y = h - (mag / maxMag) * (h*0.9);
+    if(k===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle='#666'; ctx.font='11px system-ui'; ctx.textAlign='center'; ctx.textBaseline='top';
+  for(let f=0; f<=500; f+=100){ const x=(f/FMAX)*w; ctx.fillRect(x,h-6,1,6); ctx.fillText(String(f), x, h-16); }
+  const x580=(580/FMAX)*w; ctx.fillRect(x580,h-6,1,6); ctx.fillText('580', x580, h-16);
+
+  ctx.fillStyle='#b91c1c';
+  [fc, Math.abs(fc-fm), fc+fm].forEach(f=>{ if(f>=0 && f<=FMAX){ const x=(f/FMAX)*w; ctx.fillRect(x-1, 0, 2, h); }});
+}
+
+/*** Equations & caption ***/
+function updateEq(){
+  const w=(2*Math.PI*fc).toFixed(3), a=(2*Math.PI*fm).toFixed(3);
+  document.getElementById('eqBox').textContent =
+`Carrier-present AM:
+x(t) = (1 + m cos(α t)) cos(ω t)
+
+Current:
+Carrier Frequency = ${fc.toFixed(2)} Hz  
+Modulator Frequency = ${fm.toFixed(2)} Hz `;
+}
+function updateCaption(){
+  const el = document.getElementById('freqInfo');
+  el.textContent = "Carrier (Blue) -- Modulator (Orange)";
+}
+
+/*** Canvases ***/
+const ctxTop = document.getElementById('top').getContext('2d');
+const ctxMid = document.getElementById('mid').getContext('2d');
+const ctxFFT = document.getElementById('fft').getContext('2d');
+
+/*** Main loop ***/
+let last = performance.now();
+function loop(now){
+  const dtWall = (now - last)/1000; last = now;
+
+  // 1) Generate samples for FFT at fixed Fs (independent of scroll speed)
+  let nGen = Math.max(1, Math.floor(dtWall * Fs));
+  if (nGen > 8000) nGen = 8000;
+  for(let i=0;i<nGen;i++){
+    const x = amAt(simTime);
+    pushFftSample(x);
+    simTime += dt;               // fixed-rate time for true FFT frequencies
+  }
+
+  // 2) Advance view time by scroll speed (affects only display)
+  viewTime += dtWall * speed;
+
+  // 3) Draw with viewTime
+  drawOverlaidTime(ctxTop);
+  drawSingleTime(ctxMid);
+  ensureFftSize();
+  drawFFT(ctxFFT);
+
+  requestAnimationFrame(loop);
+}
+
+// Init text and start
+updateEq(); updateCaption();
+requestAnimationFrame(loop);
+</script>
+<footer style="text-align:left;font-size:12px;color:#555;margin-top:24px;padding-top:8px;border-top:1px solid #ddd;">
+  © 2025 Red Wolf Reliability — All Rights Reserved.
+</footer>
+</body>
+</html>
